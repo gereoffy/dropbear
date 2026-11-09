@@ -28,6 +28,9 @@
 #include "includes.h"
 
 void seedrandom(void);
+#if DROPBEAR_SFTP_INTERNAL
+void clear_random(void);
+#endif
 void genrandom(unsigned char* buf, unsigned int len);
 void addrandom(const unsigned char * buf, unsigned int len);
 void gen_random_mpint(const mp_int *max, mp_int *rand);

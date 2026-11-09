@@ -309,6 +309,15 @@ void seedrandom() {
 	write_urandom();
 }
 
+#if DROPBEAR_SFTP_INTERNAL
+/* Forget the SSH transport's PRNG state in the forked SFTP child. */
+void clear_random(void) {
+	m_burn(hashpool, sizeof(hashpool));
+	counter = 0;
+	donerandinit = 0;
+}
+#endif
+
 /* return len bytes of pseudo-random data */
 void genrandom(unsigned char* buf, unsigned int len) {
 

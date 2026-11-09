@@ -55,6 +55,7 @@ int main(void) {
 
 #include "includes.h"
 #include "dbutil.h"
+#include "dbrandom.h"
 #include "session.h"
 #include "runopts.h"
 #include "svr-sftp.h"
@@ -1362,8 +1363,7 @@ static int is_unix_socket(int fd) {
 }
 
 /* Runs in the forked session child with stdin/stdout connected to the
- * channel, after the user switch. The hostkey and prng state have already
- * been wiped by execchild(). */
+ * channel, after the user switch. execchild() has wiped the hostkey. */
 void svr_sftp_internal(void) {
 	unsigned int i;
 
@@ -1375,7 +1375,8 @@ void svr_sftp_internal(void) {
 		_exit(EXIT_FAILURE);
 	}
 
-	/* the session keys aren't needed in this process */
+	/* SFTP does not need the transport PRNG or session keys. */
+	clear_random();
 	if (ses.keys) {
 		m_burn(ses.keys, sizeof(*ses.keys));
 	}
