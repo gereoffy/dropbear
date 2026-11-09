@@ -1366,6 +1366,14 @@ static int is_unix_socket(int fd) {
 void svr_sftp_internal(void) {
 	unsigned int i;
 
+	/* There is no exec to reset the SSH transport's signal handlers. */
+	if (signal(SIGINT, SIG_DFL) == SIG_ERR ||
+			signal(SIGTERM, SIG_DFL) == SIG_ERR) {
+		sftp_log(LOG_ERR, "sftp user %s: failed to reset signal handlers: %s",
+				ses.authstate.pw_name, strerror(errno));
+		_exit(EXIT_FAILURE);
+	}
+
 	/* the session keys aren't needed in this process */
 	if (ses.keys) {
 		m_burn(ses.keys, sizeof(*ses.keys));
