@@ -1352,20 +1352,49 @@ int sftp_server_main(int infd, int outfd, const char *user) {
 
 #ifndef SFTP_STANDALONE
 
-/* keep AF_UNIX sockets (the syslog socket, opened before the chroot) */
-static int is_unix_socket(int fd) {
-	struct sockaddr_storage ss;
-	socklen_t len = sizeof(ss);
-	if (getsockname(fd, (struct sockaddr *)&ss, &len) < 0) {
-		return 0;
+#ifndef DISABLE_SYSLOG
+static int sftp_syslog_fd = -1;
+static struct stat sftp_syslog_socket;
+
+/* Reopen syslog before chroot. openlog() does not return its fd. The
+ * single-threaded connection process can check the first available slot
+ * for the socket allocated by LOG_NDELAY. */
+void svr_sftp_prepare_syslog(void) {
+	int fd;
+
+	closelog();
+	sftp_syslog_fd = -1;
+	fd = fcntl(STDERR_FILENO, F_DUPFD, 3);
+	if (fd >= 0) {
+		m_close(fd);
 	}
-	return ss.ss_family == AF_UNIX;
+	openlog(PROGNAME, LOG_PID | LOG_NDELAY, LOG_AUTHPRIV);
+	if (fd >= 0 && fstat(fd, &sftp_syslog_socket) == 0 &&
+			S_ISSOCK(sftp_syslog_socket.st_mode)) {
+		sftp_syslog_fd = fd;
+	}
 }
+
+static int sftp_inherited_syslog_fd(void) {
+	struct stat st;
+
+	if (sftp_syslog_fd >= 0 && fstat(sftp_syslog_fd, &st) == 0 &&
+			S_ISSOCK(st.st_mode) && st.st_dev == sftp_syslog_socket.st_dev &&
+			st.st_ino == sftp_syslog_socket.st_ino) {
+		return sftp_syslog_fd;
+	}
+
+	/* libc may have reconnected since auth. Reset its cached fd before
+	 * closing descriptors so it cannot later close a reused SFTP handle. */
+	closelog();
+	return -1;
+}
+#endif /* DISABLE_SYSLOG */
 
 /* Runs in the forked session child with stdin/stdout connected to the
  * channel, after the user switch. execchild() has wiped the hostkey. */
 void svr_sftp_internal(void) {
-	unsigned int i;
+	int i, log_fd = -1;
 
 	/* There is no exec to reset the SSH transport's signal handlers. */
 	if (signal(SIGINT, SIG_DFL) == SIG_ERR ||
@@ -1384,10 +1413,14 @@ void svr_sftp_internal(void) {
 		m_burn(ses.newkeys, sizeof(*ses.newkeys));
 	}
 
-	/* close the network socket and other channels' fds, like
-	 * run_command() does before exec */
+#ifndef DISABLE_SYSLOG
+	if (opts.usingsyslog) {
+		log_fd = sftp_inherited_syslog_fd();
+	}
+#endif
+	/* Close the transport and channel fds, keeping only the syslog socket. */
 	for (i = 3; i <= ses.maxfd; i++) {
-		if (!is_unix_socket(i)) {
+		if (i != log_fd) {
 			m_close(i);
 		}
 	}

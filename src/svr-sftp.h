@@ -14,6 +14,11 @@
 /* Serve SFTP on infd/outfd until EOF. Returns the process exit code. */
 int sftp_server_main(int infd, int outfd, const char *user);
 
+#ifndef DISABLE_SYSLOG
+/* Reopen and identify the syslog socket before changing root. */
+void svr_sftp_prepare_syslog(void);
+#endif
+
 /* Called in the forked session child instead of exec(). Does not return. */
 void svr_sftp_internal(void);
 

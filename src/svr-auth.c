@@ -35,6 +35,7 @@
 #include "auth.h"
 #include "runopts.h"
 #include "dbrandom.h"
+#include "svr-sftp.h"
 
 static int checkusername(const char *username, unsigned int userlen);
 
@@ -446,6 +447,12 @@ void send_msg_userauth_failure(int partial, int incrfail) {
 void send_msg_userauth_success() {
 
 	TRACE(("enter send_msg_userauth_success"))
+
+#if DROPBEAR_SFTP_INTERNAL && !defined(DISABLE_SYSLOG)
+	if (opts.usingsyslog) {
+		svr_sftp_prepare_syslog();
+	}
+#endif
 
 	CHECKCLEARTOWRITE();
 
