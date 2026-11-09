@@ -29,14 +29,17 @@ ha ettől eltérő.
 | beépített sftp, chroot nélkül | internal | `DROPBEAR_SFTP_INTERNAL 1`<br>`SFTPSERVER_PATH "internal-sftp"` |
 | chroot, beépített sftp-vel | mindkettő | `DROPBEAR_SFTP_CHROOT 1`<br>`DROPBEAR_SFTP_CHROOT_SERVER "internal-sftp"`<br>`DROPBEAR_SFTP_INTERNAL 1` |
 
-A két patch nem tud egymásról, csak a `"internal-sftp"` parancsnéven keresztül
-kapcsolódnak. A chroot patch a chrootolt user parancsát mindig
+A két patch önállóan is használható. A chroot patch az írható home
+engedélyezéséhez ellenőrzi, hogy a beépített szerver valóban be van-e fordítva,
+és a szerverparancs pontosan `"internal-sftp"`-e. A chroot patch a chrootolt
+user parancsát mindig
 `DROPBEAR_SFTP_CHROOT_SERVER`-re állítja. Az internal patch minden olyan
 parancsot, ami pontosan `"internal-sftp"`, a beépített szerverrel szolgál ki,
-még a chroot ág exec-je előtt. Ha a `DROPBEAR_SFTP_CHROOT_SERVER`
-`"internal-sftp"`, de az internal patch hiányzik vagy a `DROPBEAR_SFTP_INTERNAL`
-0, a dropbear egy `internal-sftp` nevű programot próbál indítani. Ez nem
-sikerül, a session `Child failed` hibával áll le.
+még a chroot ág exec-je előtt. Ha a `DROPBEAR_SFTP_INTERNAL` 1, de az internal
+patch hiányzik, a fordítás
+meghiúsul a hiányzó fejléc miatt. Ha a kapcsoló 0, az `"internal-sftp"` név
+önmagában nem engedélyezi a felhasználó tulajdonában álló home-ot: a külső
+szerverre vonatkozó, root tulajdont megkövetelő szabály érvényes.
 
 ## 1. chroot patch (`sftp-chroot` branch)
 
@@ -44,16 +47,19 @@ Kódja teljes egészében `#if DROPBEAR_SFTP_CHROOT` alatt van. A `sysoptions.h`
 `#error`-t ad, ha `DROPBEAR_SFTPSERVER` 0, mert akkor a chrootolt user semmit
 sem tudna csinálni.
 
-1. **Sikeres auth után, még rootként** (`svr-auth.c`, `send_msg_userauth_success`,
-   a `svr_switch_user()` előtt): ha a user tagja a `DROPBEAR_SFTP_CHROOT_GROUP`
-   csoportnak (elsődleges gid vagy `/etc/group` tagság), a dropbear ellenőrzi,
-   hogy a home root tulajdonú és nem group/other írható. Még a chroot előtt
-   `initgroups()`-szal beállítja a kiegészítő csoportokat és `tzset()`-tel
-   betölti az időzónát, mert a chrootban nincs `/etc/group` és
-   `/etc/localtime`. Ezután `chroot(home)`. Ha a home nem felel meg, a
-   kapcsolat bontódik és syslogba kerül az ok. A `pw_dir` ezután `/`, a userre
-   váltás a megszokott módon történik, csak az `initgroups()` marad ki, hogy
-   ne törölje a már beállított csoportokat.
+1. **Sikeres auth után** (`svr-auth.c`, `svr_sftp_chroot`): a megadott csoport
+   tagjainál a home abszolút útvonalát könyvtár-descriptorokkal járja be.
+   Minden szülő root tulajdonú, group/other által nem írható kell legyen;
+   symlink és `.`/`..` útvonalkomponens nem megengedett. A home maga root
+   tulajdonú, vagy a beépített szerver tényleges kiválasztásakor a belépő user
+   tulajdona is lehet. Group/other számára a home sem lehet írható.
+   Az `initgroups()`, `setgid()` és `tzset()` még a chroot előtt fut.
+   `fchdir()`-rel a már ellenőrzött könyvtárba lép, lezárja a descriptort,
+   majd `chroot(".")` után azonnal `setuid()`-del végleg leadja a root jogot.
+   Ez `DROPBEAR_SVR_DROP_PRIVS=0` mellett is a kapcsolatfolyamatban történik.
+   A UID/GID ellenőrzésekig nincs naplózás, NSS-lekérdezés vagy memóriakezelés;
+   sikertelen jogosultságleadáskor közvetlen `_exit()` következik.
+   UID 0 account nem használhatja ezt a chrootot. Ezután a `pw_dir` `/` lesz.
 2. **Session kérések** (`svr-chansession.c`): chrootolt usernek csak az `sftp`
    subsystem engedett. Shell, exec, pty kérés elutasítva. A session gyerek
    kihagyja a `seedrandom()` újraseedelést, mert a chrootban nincs
@@ -66,8 +72,9 @@ sem tudna csinálni.
    forward mindkét iránya, az agent és az X11 forward is elutasítva chrootolt
    usernek (`svr-tcpfwd.c`, `svr-streamfwd.c`, `svr-agentfwd.c`, `svr-x11fwd.c`).
 5. **Exec**: shell nélkül, közvetlenül `execv(DROPBEAR_SFTP_CHROOT_SERVER)`.
-   Külső programnál a chrootban nincs libc, ezért a binárisnak statikusnak kell
-   lennie (lásd lent). Az internal patch-csel ez a lépés el sem érhető.
+   Üres chroot esetén a külső programnak statikusnak kell lennie; dinamikus
+   programhoz a betöltőt és a szükséges könyvtárakat is telepíteni kell.
+   A beépített szerver kiválasztásakor ez a lépés el sem érhető.
 6. **Syslog** (`dbutil.c`): `openlog` `LOG_NDELAY` flaggel, hogy a `/dev/log`
    socket a chroot előtt nyíljon, különben a chroot utáni logsorok elvesznének.
 
@@ -115,15 +122,15 @@ A szerver tulajdonságai:
 - A chmod-ból a setuid/setgid bitek ki vannak maszkolva.
 - A FIFO-k `O_NONBLOCK`-kal nyílnak, így egy FIFO nem akaszthatja meg a szervert.
 - Indulás előtt a gyerekfolyamat törli a session kulcsokat a memóriából
-  (a hostkey-t és a prng állapotát a dropbear már amúgy is törli), és lezárja
-  a hálózati socketet és a többi csatorna fd-it. A syslog AF_UNIX socketje
-  nyitva marad.
-- Chrootban: owner/group számként jelenik meg (`ls -l`), mert nincs passwd.
-  Az idő UTC, mert nincs `/etc/localtime`.
+  és az örökölt PRNG-állapotot; a hostkey-t a Dropbear session-indítása törli.
+  Lezárja a hálózati socketet és a többi csatorna fd-it. Csak a chroot előtt
+  külön azonosított syslog socket marad nyitva.
+- Az owner/group számként jelenik meg (`ls -l`), NSS-lekérdezés nélkül.
+  A chroot patch még belépés előtt betölti az időzónát.
 - Logolás csak syslogba megy (`-E` módban a gyerek stderr-je a kliens
   csatornája, oda nem írunk). Ha `LOG_COMMANDS 1`, minden módosító művelet
   logolódik (open flagekkel, close olvasott/írt bájtszámmal, remove, rename,
-  mkdir, rmdir, symlink, hardlink, setstat), a session végén pedig az
+  mkdir, rmdir, symlink, hardlink, setstat, fsetstat), a session végén pedig az
   összesítés.
 - A `DROPBEAR_VFORK`-kal (uClinux, MMU nélkül) nem használható, ezt a build
   `#error`-ral jelzi.
@@ -164,31 +171,43 @@ a fájlok tulajdonosa számként jelenik meg.
 
 ## User beállítása
 
+Beépített SFTP esetén a szokásos, saját tulajdonú home használható:
+
 ```
 groupadd sftponly
 usermod -aG sftponly USER
+chown USER /home/USER
+chmod 700 /home/USER
+```
+
+Ehhez mindkét kapcsoló legyen 1, és a `DROPBEAR_SFTP_CHROOT_SERVER` értéke
+pontosan `"internal-sftp"`. A `/home` és minden további szülő root tulajdonú,
+group/other számára nem írható kell legyen. A `755` vagy `750` home-mód is
+megfelel, a `775` nem. A home útvonalában symlink, `.` és `..` nem lehet;
+symlinkelt home esetén a tényleges abszolút útvonalat kell beállítani.
+
+A user a home-ját `/`-ként látja, és közvetlenül ide is tölthet fel.
+A chrootba nem kell sem bináris, sem `/dev`, sem `/etc`.
+
+Külső SFTP-szerver esetén továbbra is root tulajdonú home és külön írható
+alkönyvtár szükséges:
+
+```
 chown root:root /home/USER
-chmod 755 /home/USER             # root tulajdon, nem írható, de olvasható
+chmod 755 /home/USER
 mkdir /home/USER/files
-chown USER /home/USER/files      # ide írhat
+chown USER /home/USER/files
+cp gesftpserver /home/USER/.sftpserver
+chown root:root /home/USER/.sftpserver
+chmod 755 /home/USER/.sftpserver
 ```
 
-A home a chroot gyökere: a user `/`-ként látja, a `files/` az írható része.
-Az internal-sftp használatakor a chrootba nem kell sem bináris, sem `/dev`,
-sem `/etc`, a régi `/home/USER/.sftpserver` binárisok törölhetők.
-
-Külső szervernél:
-
-```
-cp gesftpserver /home/USER/.sftpserver   # root:root 755, statikus
-```
-
-Több usernél a `.sftpserver` lehet ugyanaz a fájl hardlinkkel.
+Több usernél a külső `.sftpserver` lehet ugyanaz a fájl hardlinkkel.
 
 ## Ellenőrzés
 
 ```
-sftp USER@host          # ls, cd files, put, get, df: megy
+sftp USER@host          # ls, put, get, df: megy; kulso szervernel cd files
 ssh USER@host           # elutasítva
 ssh -L 1234:x:22 USER@host -N   # elutasítva
 ```
@@ -197,6 +216,21 @@ Syslogban: `User USER chrooted to '/home/USER'`, majd
 `User USER executing 'internal-sftp'`, `sftp session opened for user USER`, és a
 végén `sftp session closed for user USER: read N bytes, wrote M bytes`.
 Külső szervernél: `User USER executing '/.sftpserver'`.
+
+### A chroot-szabályok regressziós tesztje
+
+```
+python3 test/test_sftp_chroot_policy.py
+```
+
+Root nélkül futó, ASan/UBSan-nal fordított teszt: 56 eset nyolc buildbeállítás
+mellett. A tényleges chroot- és UID/GID-rendszerhívásokat instrumentálja, a
+könyvtárbejárás, symlinkek és a könyvtárcsere valódi fájlrendszeren történik.
+Ellenőrzi az internal/external választást, a tulajdonosokat, módokat, a
+jogosultságleadás sorrendjét és hibáit. Nem teljes SSH-integrációs teszt.
+
+A változtatás indoklása és a vizsgálat korlátai:
+[CHROOT-REVIEW.hu.md](CHROOT-REVIEW.hu.md).
 
 ### A protokollkód tesztelése önállóan
 
@@ -222,8 +256,9 @@ patch -p1 --dry-run < 0001-Add-a-built-in-sftp-server-like-OpenSSH-internal-sft.
   `svr-auth.c`, `svr-chansession.c`, `svr-tcpfwd.c`, `svr-streamfwd.c`,
   `svr-agentfwd.c`, `svr-x11fwd.c`;
 - internal patch: `Makefile.in`, `default_options.h`, `svr-chansession.c`,
-  plusz az új `svr-sftp.c` és `svr-sftp.h`.
+  `svr-auth.c`, `dbrandom.c`, `dbrandom.h`, valamint az új `svr-sftp.c` és
+  `svr-sftp.h`.
 
 Ha valamelyik hunk nem megy fel, a meglévő fájlokban a változtatás mindenhol
-pár sor, kézzel átvihető. Az új fájlok a dropbear belsejéből csak a `ses`,
-`opts`, `m_burn`, `m_close` és `_dropbear_log` neveket használják.
+helyi, de biztonsági ellenőrzést igényel. A két patch alkalmazási sorrendjét
+és a beépített/külső szerver konfigurációit is újra kell tesztelni.

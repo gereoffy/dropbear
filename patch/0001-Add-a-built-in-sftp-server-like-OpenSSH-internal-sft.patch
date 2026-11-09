@@ -1,36 +1,28 @@
-From 0cca844a5decea46a9276d3ad8f2eebc64dac82c Mon Sep 17 00:00:00 2001
+From 83bc8f296d4b122134f3edefad9bb791124fedaf Mon Sep 17 00:00:00 2001
 From: A'rpi <arpi.git@interoot.hu>
-Date: Sun, 11 Oct 2026 19:07:05 +0200
+Date: Mon, 9 Nov 2026 10:22:32 +0100
 Subject: [PATCH] Add a built-in sftp server, like OpenSSH internal-sftp
 
-With DROPBEAR_SFTP_INTERNAL a command of exactly "internal-sftp", from
-SFTPSERVER_PATH, a forced command or an sftp chroot, is served by the
-new src/svr-sftp.c in the session child instead of exec()ing a
-program. No binary, libraries or device nodes are needed, so it works
-inside a chroot and on systems without OpenSSH's sftp-server.
+Provide an optional built-in SFTP v3 server selected by the exact command
+"internal-sftp". Run it in the session child after switching user, without
+executing a shell or external program. Includes OpenSSH filesystem
+extensions and operation logging.
 
-It implements SFTP protocol version 3 (draft-ietf-secsh-filexfer-02)
-with the OpenSSH extensions posix-rename, statvfs, fstatvfs, hardlink,
-fsync and limits, which is what the OpenSSH sftp client uses. realpath
-tolerates a missing last component like OpenSSH, the client depends on
-that for "put -r". Packets are parsed with bounds checks and a
-malformed packet ends the session. Logging only goes to syslog, with
-LOG_COMMANDS every modifying operation is logged.
+Include the subsequent internal-sftp branch fixes: reset termination
+signals, keep FIFO I/O nonblocking, log FSETSTAT, reject truncated INIT,
+wipe inherited PRNG state, and retain only the identified syslog socket.
 
-The protocol code only uses libc and can be built standalone for
-testing with the OpenSSH client:
-
-    cc -DSFTP_STANDALONE -o sftp-test src/svr-sftp.c
-    sftp -D ./sftp-test
-
-Disabled by default with DROPBEAR_SFTP_INTERNAL 0.
+Disabled by default with DROPBEAR_SFTP_INTERNAL=0. Requires fork().
 ---
  Makefile.in           |    2 +-
+ src/dbrandom.c        |    9 +
+ src/dbrandom.h        |    3 +
  src/default_options.h |    5 +
+ src/svr-auth.c        |    7 +
  src/svr-chansession.c |    8 +
- src/svr-sftp.c        | 1390 +++++++++++++++++++++++++++++++++++++++++
- src/svr-sftp.h        |   20 +
- 5 files changed, 1424 insertions(+), 1 deletion(-)
+ src/svr-sftp.c        | 1433 +++++++++++++++++++++++++++++++++++++++++
+ src/svr-sftp.h        |   25 +
+ 8 files changed, 1491 insertions(+), 1 deletion(-)
  create mode 100644 src/svr-sftp.c
  create mode 100644 src/svr-sftp.h
 
@@ -47,6 +39,40 @@ index 8f178ee..50f7131 100644
  SVROBJS = $(patsubst %,$(OBJ_DIR)/%,$(_SVROBJS))
  
  _CLIOBJS=cli-main.o cli-auth.o cli-authpasswd.o cli-kex.o \
+diff --git a/src/dbrandom.c b/src/dbrandom.c
+index aa72203..63747f1 100644
+--- a/src/dbrandom.c
++++ b/src/dbrandom.c
+@@ -309,6 +309,15 @@ void seedrandom() {
+ 	write_urandom();
+ }
+ 
++#if DROPBEAR_SFTP_INTERNAL
++/* Forget the SSH transport's PRNG state in the forked SFTP child. */
++void clear_random(void) {
++	m_burn(hashpool, sizeof(hashpool));
++	counter = 0;
++	donerandinit = 0;
++}
++#endif
++
+ /* return len bytes of pseudo-random data */
+ void genrandom(unsigned char* buf, unsigned int len) {
+ 
+diff --git a/src/dbrandom.h b/src/dbrandom.h
+index 1db2c2f..8faeb4b 100644
+--- a/src/dbrandom.h
++++ b/src/dbrandom.h
+@@ -28,6 +28,9 @@
+ #include "includes.h"
+ 
+ void seedrandom(void);
++#if DROPBEAR_SFTP_INTERNAL
++void clear_random(void);
++#endif
+ void genrandom(unsigned char* buf, unsigned int len);
+ void addrandom(const unsigned char * buf, unsigned int len);
+ void gen_random_mpint(const mp_int *max, mp_int *rand);
 diff --git a/src/default_options.h b/src/default_options.h
 index 2a5ebc0..2ea5bba 100644
 --- a/src/default_options.h
@@ -63,6 +89,31 @@ index 2a5ebc0..2ea5bba 100644
  
  /* If you want to enable running an sftp server (such as the one included with
   * OpenSSH), set the path below and set DROPBEAR_SFTPSERVER.
+diff --git a/src/svr-auth.c b/src/svr-auth.c
+index ca19382..4e2d060 100644
+--- a/src/svr-auth.c
++++ b/src/svr-auth.c
+@@ -35,6 +35,7 @@
+ #include "auth.h"
+ #include "runopts.h"
+ #include "dbrandom.h"
++#include "svr-sftp.h"
+ 
+ static int checkusername(const char *username, unsigned int userlen);
+ 
+@@ -447,6 +448,12 @@ void send_msg_userauth_success() {
+ 
+ 	TRACE(("enter send_msg_userauth_success"))
+ 
++#if DROPBEAR_SFTP_INTERNAL && !defined(DISABLE_SYSLOG)
++	if (opts.usingsyslog) {
++		svr_sftp_prepare_syslog();
++	}
++#endif
++
+ 	CHECKCLEARTOWRITE();
+ 
+ 	buf_putbyte(ses.writepayload, SSH_MSG_USERAUTH_SUCCESS);
 diff --git a/src/svr-chansession.c b/src/svr-chansession.c
 index a2ea1fc..55c692c 100644
 --- a/src/svr-chansession.c
@@ -91,10 +142,10 @@ index a2ea1fc..55c692c 100644
  	/* set up X11 forwarding if enabled */
 diff --git a/src/svr-sftp.c b/src/svr-sftp.c
 new file mode 100644
-index 0000000..f9b2484
+index 0000000..1fb14ed
 --- /dev/null
 +++ b/src/svr-sftp.c
-@@ -0,0 +1,1390 @@
+@@ -0,0 +1,1433 @@
 +/*
 + * Dropbear SSH
 + *
@@ -152,6 +203,7 @@ index 0000000..f9b2484
 +
 +#include "includes.h"
 +#include "dbutil.h"
++#include "dbrandom.h"
 +#include "session.h"
 +#include "runopts.h"
 +#include "svr-sftp.h"
@@ -752,15 +804,10 @@ index 0000000..f9b2484
 +	mode = (a.flags & SSH_FILEXFER_ATTR_PERMISSIONS)
 +		? (mode_t)(a.perm & SFTP_MODE_MASK) : 0666;
 +
-+	/* O_NONBLOCK so a FIFO can't hang us, cleared again below */
++	/* Keep O_NONBLOCK for I/O as well as open, so FIFOs cannot block. */
 +	fd = open(path, flags | O_NONBLOCK | O_NOCTTY, mode);
 +	if (fd < 0) {
 +		send_errno(id, errno);
-+		goto out;
-+	}
-+	if (fcntl(fd, F_SETFL, flags & O_APPEND) < 0) {
-+		send_errno(id, errno);
-+		close(fd);
 +		goto out;
 +	}
 +	h = handle_new(HANDLE_FILE, fd, (pflags & SSH_FXF_APPEND) != 0, NULL, path);
@@ -941,6 +988,9 @@ index 0000000..f9b2484
 +		send_status(id, SSH_FX_FAILURE, "Invalid handle");
 +		return;
 +	}
++#if SFTP_LOG_OPS
++	sftp_log(LOG_INFO, "sftp user %s: fsetstat \"%s\"", sftp_user, logpath(h->path));
++#endif
 +	send_result(id, apply_attrs(handle_fd(h), h->path, &a));
 +}
 +
@@ -1396,6 +1446,9 @@ index 0000000..f9b2484
 +				fatal("expected SSH_FXP_INIT");
 +			}
 +			(void)get_u32(&in); /* client version, we only do 3 */
++			if (in.bad) {
++				fatal("truncated SSH_FXP_INIT");
++			}
 +			send_version();
 +			initialized = 1;
 +			continue;
@@ -1447,23 +1500,60 @@ index 0000000..f9b2484
 +
 +#ifndef SFTP_STANDALONE
 +
-+/* keep AF_UNIX sockets (the syslog socket, opened before the chroot) */
-+static int is_unix_socket(int fd) {
-+	struct sockaddr_storage ss;
-+	socklen_t len = sizeof(ss);
-+	if (getsockname(fd, (struct sockaddr *)&ss, &len) < 0) {
-+		return 0;
++#ifndef DISABLE_SYSLOG
++static int sftp_syslog_fd = -1;
++static struct stat sftp_syslog_socket;
++
++/* Reopen syslog before chroot. openlog() does not return its fd. The
++ * single-threaded connection process can check the first available slot
++ * for the socket allocated by LOG_NDELAY. */
++void svr_sftp_prepare_syslog(void) {
++	int fd;
++
++	closelog();
++	sftp_syslog_fd = -1;
++	fd = fcntl(STDERR_FILENO, F_DUPFD, 3);
++	if (fd >= 0) {
++		m_close(fd);
 +	}
-+	return ss.ss_family == AF_UNIX;
++	openlog(PROGNAME, LOG_PID | LOG_NDELAY, LOG_AUTHPRIV);
++	if (fd >= 0 && fstat(fd, &sftp_syslog_socket) == 0 &&
++			S_ISSOCK(sftp_syslog_socket.st_mode)) {
++		sftp_syslog_fd = fd;
++	}
 +}
 +
-+/* Runs in the forked session child with stdin/stdout connected to the
-+ * channel, after the user switch. The hostkey and prng state have already
-+ * been wiped by execchild(). */
-+void svr_sftp_internal(void) {
-+	unsigned int i;
++static int sftp_inherited_syslog_fd(void) {
++	struct stat st;
 +
-+	/* the session keys aren't needed in this process */
++	if (sftp_syslog_fd >= 0 && fstat(sftp_syslog_fd, &st) == 0 &&
++			S_ISSOCK(st.st_mode) && st.st_dev == sftp_syslog_socket.st_dev &&
++			st.st_ino == sftp_syslog_socket.st_ino) {
++		return sftp_syslog_fd;
++	}
++
++	/* libc may have reconnected since auth. Reset its cached fd before
++	 * closing descriptors so it cannot later close a reused SFTP handle. */
++	closelog();
++	return -1;
++}
++#endif /* DISABLE_SYSLOG */
++
++/* Runs in the forked session child with stdin/stdout connected to the
++ * channel, after the user switch. execchild() has wiped the hostkey. */
++void svr_sftp_internal(void) {
++	int i, log_fd = -1;
++
++	/* There is no exec to reset the SSH transport's signal handlers. */
++	if (signal(SIGINT, SIG_DFL) == SIG_ERR ||
++			signal(SIGTERM, SIG_DFL) == SIG_ERR) {
++		sftp_log(LOG_ERR, "sftp user %s: failed to reset signal handlers: %s",
++				ses.authstate.pw_name, strerror(errno));
++		_exit(EXIT_FAILURE);
++	}
++
++	/* SFTP does not need the transport PRNG or session keys. */
++	clear_random();
 +	if (ses.keys) {
 +		m_burn(ses.keys, sizeof(*ses.keys));
 +	}
@@ -1471,10 +1561,14 @@ index 0000000..f9b2484
 +		m_burn(ses.newkeys, sizeof(*ses.newkeys));
 +	}
 +
-+	/* close the network socket and other channels' fds, like
-+	 * run_command() does before exec */
++#ifndef DISABLE_SYSLOG
++	if (opts.usingsyslog) {
++		log_fd = sftp_inherited_syslog_fd();
++	}
++#endif
++	/* Close the transport and channel fds, keeping only the syslog socket. */
 +	for (i = 3; i <= ses.maxfd; i++) {
-+		if (!is_unix_socket(i)) {
++		if (i != log_fd) {
 +			m_close(i);
 +		}
 +	}
@@ -1487,10 +1581,10 @@ index 0000000..f9b2484
 +#endif /* SFTP_STANDALONE || DROPBEAR_SFTP_INTERNAL */
 diff --git a/src/svr-sftp.h b/src/svr-sftp.h
 new file mode 100644
-index 0000000..781e848
+index 0000000..20107e1
 --- /dev/null
 +++ b/src/svr-sftp.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,25 @@
 +#ifndef DROPBEAR_SVR_SFTP_H_
 +#define DROPBEAR_SVR_SFTP_H_
 +
@@ -1506,6 +1600,11 @@ index 0000000..781e848
 +
 +/* Serve SFTP on infd/outfd until EOF. Returns the process exit code. */
 +int sftp_server_main(int infd, int outfd, const char *user);
++
++#ifndef DISABLE_SYSLOG
++/* Reopen and identify the syslog socket before changing root. */
++void svr_sftp_prepare_syslog(void);
++#endif
 +
 +/* Called in the forked session child instead of exec(). Does not return. */
 +void svr_sftp_internal(void);

@@ -1,43 +1,46 @@
-From 9ba19158a57b53879d3a223427087bfe24cec585 Mon Sep 17 00:00:00 2001
+From fd940523b60559b670028cab45af9a8d84d3c7ee Mon Sep 17 00:00:00 2001
 From: A'rpi <arpi.git@interoot.hu>
-Date: Sun, 11 Oct 2026 19:07:05 +0200
+Date: Mon, 9 Nov 2026 10:22:32 +0100
 Subject: [PATCH] Add sftp chroot for members of a group
 
-Members of DROPBEAR_SFTP_CHROOT_GROUP are chroot()ed to their home
-directory after authentication and can only use the sftp subsystem,
-run as DROPBEAR_SFTP_CHROOT_SERVER inside the chroot. Shell, exec, pty,
-tcp/stream/agent/X11 forwarding requests are refused. This is the
-equivalent of OpenSSH
+Members of DROPBEAR_SFTP_CHROOT_GROUP are confined to their home and
+may only use the SFTP subsystem. Shell, exec, pty, TCP/Unix, agent and
+X11 forwarding requests are rejected.
 
-    Match Group sftponly
-        ChrootDirectory %h
-        ForceCommand internal-sftp
+Walk the absolute home path through root-owned, non-group/world-writable
+ancestors using directory descriptors, without following symlinks. The
+home itself must also be root-owned unless DROPBEAR_SFTP_INTERNAL is
+compiled in and DROPBEAR_SFTP_CHROOT_SERVER is exactly "internal-sftp";
+in that case it may be owned by the authenticated non-root user. It must
+still not be group/world writable.
 
-The home directory must be owned by root and not group/world writable.
-The chroot happens while still root, before svr_switch_user().
-Supplementary groups and the timezone are looked up beforehand, there
-is no /etc/group or /etc/localtime inside the chroot, and syslog is
-opened with LOG_NDELAY so that the socket exists before the chroot.
-The session child skips the prng reseed since /dev/urandom may not be
-available inside, it doesn't use the prng anyway.
+Set supplementary and primary groups and load the timezone before
+entering the checked directory. Follow chroot immediately with permanent
+UID dropping, before logging, allocation, NSS lookup or cleanup. This
+also applies when DROPBEAR_SVR_DROP_PRIVS is disabled. No saved utmp GID
+is retained. Failure to drop privileges terminates with _exit().
 
-The server inside the chroot is either a statically linked binary, or
-"internal-sftp" when built with the built-in sftp server.
+The external server is executed directly without a shell and normally
+needs to be static. The internal server needs no programs inside the jail.
+The session child skips entropy reseeding in the jail. The internal-SFTP
+patch separately wipes its inherited PRNG state. Open syslog before chroot.
 
-Disabled by default, nothing changes unless DROPBEAR_SFTP_CHROOT is set
-to 1 in localoptions.h.
+Disabled by default. Includes unprivileged ASan/UBSan policy and failure
+regressions; these do not replace full Linux/root SSH integration tests.
 ---
- src/auth.h            | 13 ++++++++
- src/dbutil.c          |  2 +-
- src/default_options.h | 11 +++++++
- src/svr-agentfwd.c    |  2 +-
- src/svr-auth.c        | 72 +++++++++++++++++++++++++++++++++++++++++--
- src/svr-chansession.c | 36 ++++++++++++++++++++--
- src/svr-streamfwd.c   |  6 ++--
- src/svr-tcpfwd.c      |  8 ++++-
- src/svr-x11fwd.c      |  2 +-
- src/sysoptions.h      |  4 +++
- 10 files changed, 145 insertions(+), 11 deletions(-)
+ src/auth.h                      |  13 ++
+ src/dbutil.c                    |   2 +-
+ src/default_options.h           |  15 ++
+ src/svr-agentfwd.c              |   2 +-
+ src/svr-auth.c                  | 129 +++++++++++++++-
+ src/svr-chansession.c           |  36 ++++-
+ src/svr-streamfwd.c             |   6 +-
+ src/svr-tcpfwd.c                |   8 +-
+ src/svr-x11fwd.c                |   2 +-
+ src/sysoptions.h                |   4 +
+ test/test_sftp_chroot_policy.py | 261 ++++++++++++++++++++++++++++++++
+ 11 files changed, 469 insertions(+), 9 deletions(-)
+ create mode 100644 test/test_sftp_chroot_policy.py
 
 diff --git a/src/auth.h b/src/auth.h
 index 8fe8074..eb49bd1 100644
@@ -86,10 +89,10 @@ index a341413..588e3a4 100644
  }
  #endif /* DISABLE_SYSLOG */
 diff --git a/src/default_options.h b/src/default_options.h
-index 2a5ebc0..59f08b6 100644
+index 2a5ebc0..3d769cb 100644
 --- a/src/default_options.h
 +++ b/src/default_options.h
-@@ -358,6 +358,17 @@ group1 in Dropbear server too */
+@@ -358,6 +358,21 @@ group1 in Dropbear server too */
  #define DROPBEAR_SFTPSERVER 1
  #define SFTPSERVER_PATH "/usr/libexec/sftp-server"
  
@@ -99,7 +102,11 @@ index 2a5ebc0..59f08b6 100644
 + * linked binary, or "internal-sftp" with the built-in sftp server
 + * (DROPBEAR_SFTP_INTERNAL). Equivalent to OpenSSH ChrootDirectory %h with
 + * ForceCommand internal-sftp.
-+ * The home directory must be owned by root and not group/world writable. */
++ * The home and all ancestors must not be group/world writable. Ancestors
++ * must be root-owned, with no symlinks or dot components in the home path.
++ * The home itself may also be owned by the user when DROPBEAR_SFTP_INTERNAL
++ * is enabled AND DROPBEAR_SFTP_CHROOT_SERVER is exactly "internal-sftp".
++ * Otherwise the home must be owned by root. UID 0 accounts are refused. */
 +#define DROPBEAR_SFTP_CHROOT 0
 +#define DROPBEAR_SFTP_CHROOT_GROUP "sftponly"
 +#define DROPBEAR_SFTP_CHROOT_SERVER SFTPSERVER_PATH
@@ -121,21 +128,78 @@ index e63b4a9..d631e31 100644
  	}
  
 diff --git a/src/svr-auth.c b/src/svr-auth.c
-index ca19382..cbc5446 100644
+index ca19382..a60c089 100644
 --- a/src/svr-auth.c
 +++ b/src/svr-auth.c
-@@ -442,6 +442,63 @@ void send_msg_userauth_failure(int partial, int incrfail) {
+@@ -27,6 +27,9 @@
+ 
+ 
+ #include "includes.h"
++#if DROPBEAR_SFTP_CHROOT && defined(DROPBEAR_SFTP_INTERNAL) && DROPBEAR_SFTP_INTERNAL
++#include "svr-sftp.h"
++#endif
+ #include "dbutil.h"
+ #include "session.h"
+ #include "buffer.h"
+@@ -442,6 +445,126 @@ void send_msg_userauth_failure(int partial, int incrfail) {
  	TRACE(("leave send_msg_userauth_failure"))
  }
  
 +#if DROPBEAR_SFTP_CHROOT
++/* Open the jail one component at a time. A user may own the final directory
++ * only when the configured command is handled by the built-in SFTP server.
++ * Its ancestors must remain root-controlled so that the jail cannot be
++ * replaced or moved. Never follow symlinks or re-resolve the checked path. */
++static int sftp_chroot_directory(void) {
++	struct stat st;
++	char *path, *component, *saveptr = NULL;
++	int fd, nextfd;
++	int internal = 0;
++
++#if defined(DROPBEAR_SFTP_INTERNAL) && DROPBEAR_SFTP_INTERNAL
++	internal = strcmp(DROPBEAR_SFTP_CHROOT_SERVER, SFTP_INTERNAL_NAME) == 0;
++#endif
++	if (ses.authstate.pw_dir[0] != '/') {
++		dropbear_exit("sftp chroot: home must be an absolute path");
++	}
++	path = m_strdup(ses.authstate.pw_dir);
++	fd = open("/", O_RDONLY | O_DIRECTORY);
++	if (fd < 0) {
++		dropbear_exit("sftp chroot: cannot open root directory");
++	}
++	for (component = strtok_r(path, "/", &saveptr); component;
++		component = strtok_r(NULL, "/", &saveptr)) {
++		if (strcmp(component, ".") == 0 || strcmp(component, "..") == 0) {
++			dropbear_exit("sftp chroot: dot components are not allowed");
++		}
++		if (fstat(fd, &st) < 0 || st.st_uid != 0
++			|| (st.st_mode & (S_IWGRP | S_IWOTH))) {
++			dropbear_exit("sftp chroot: home ancestors must be owned by root and not group/world writable");
++		}
++		nextfd = openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
++		if (nextfd < 0) {
++			dropbear_exit("sftp chroot: cannot open home component '%s'", component);
++		}
++		m_close(fd);
++		fd = nextfd;
++	}
++	m_free(path);
++	if (fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode)) {
++		dropbear_exit("sftp chroot: bad home '%s'", ses.authstate.pw_dir);
++	}
++	if ((st.st_uid != 0 && !(internal && st.st_uid == ses.authstate.pw_uid))
++		|| (st.st_mode & (S_IWGRP | S_IWOTH))) {
++		dropbear_exit("sftp chroot: home must be owned by root (or the user for internal-sftp) and not group/world writable");
++	}
++	return fd;
++}
++
 +/* If the user is a member of DROPBEAR_SFTP_CHROOT_GROUP, chroot() into the
-+ * home directory while still root. The home directory must be owned by root
-+ * and not writable by group/other, like OpenSSH ChrootDirectory.
-+ * Must be called before svr_switch_user(). */
++ * checked home directory and immediately drop all root credentials.
++ * Drops privileges here even when DROPBEAR_SVR_DROP_PRIVS is disabled. */
 +void svr_sftp_chroot(void) {
 +	struct group *gr = NULL;
-+	struct stat st;
++	int homefd;
 +	char **mem = NULL;
 +	int member = 0;
 +
@@ -157,26 +221,42 @@ index ca19382..cbc5446 100644
 +		return;
 +	}
 +
-+	if (getuid() != 0) {
++	if (getuid() != 0 || geteuid() != 0) {
 +		dropbear_exit("sftp chroot for %s requires root", ses.authstate.pw_name);
 +	}
-+	if (stat(ses.authstate.pw_dir, &st) < 0 || !S_ISDIR(st.st_mode)) {
-+		dropbear_exit("sftp chroot: bad home '%s'", ses.authstate.pw_dir);
++	if (ses.authstate.pw_uid == 0) {
++		dropbear_exit("sftp chroot requires a non-root account");
 +	}
-+	if (st.st_uid != 0 || (st.st_mode & (S_IWGRP|S_IWOTH))) {
-+		dropbear_exit("sftp chroot: '%s' must be owned by root and not group/world writable",
-+				ses.authstate.pw_dir);
-+	}
++	homefd = sftp_chroot_directory();
 +	/* Supplementary groups have to be looked up before the chroot, there
 +	 * is no /etc/group inside. The timezone is loaded for the same reason,
 +	 * so that the session child can still print local times. */
-+	if (initgroups(ses.authstate.pw_name, ses.authstate.pw_gid) < 0) {
++	if (initgroups(ses.authstate.pw_name, ses.authstate.pw_gid) < 0
++		|| setgid(ses.authstate.pw_gid) < 0) {
 +		dropbear_exit("Error changing user group");
 +	}
 +	tzset();
 +
-+	if (chdir(ses.authstate.pw_dir) < 0 || chroot(ses.authstate.pw_dir) < 0 || chdir("/") < 0) {
++	if (fchdir(homefd) < 0) {
++		dropbear_exit("sftp chroot: cannot enter home directory");
++	}
++	m_close(homefd);
++	if (chroot(".") < 0) {
 +		dropbear_exit("sftp chroot to '%s' failed: %s", ses.authstate.pw_dir, strerror(errno));
++	}
++	/* Do not log, allocate memory, consult NSS, or run cleanup callbacks
++	 * inside the jail until all root credentials have been dropped. A
++	 * failed setuid must terminate directly, not through dropbear_exit().
++	 * No utmp saved gid is needed: these users cannot allocate a pty. */
++	if (setuid(ses.authstate.pw_uid) < 0
++		|| getuid() != ses.authstate.pw_uid
++		|| geteuid() != ses.authstate.pw_uid
++		|| getgid() != ses.authstate.pw_gid
++		|| getegid() != ses.authstate.pw_gid) {
++		_exit(EXIT_FAILURE);
++	}
++	if (chdir("/") < 0) {
++		dropbear_exit("sftp chroot: chdir failed");
 +	}
 +	dropbear_log(LOG_INFO, "User %s chrooted to '%s'", ses.authstate.pw_name, ses.authstate.pw_dir);
 +	m_free(ses.authstate.pw_dir);
@@ -188,7 +268,7 @@ index ca19382..cbc5446 100644
  /* Send a success message to the user, and set the "authdone" flag */
  void send_msg_userauth_success() {
  
-@@ -456,6 +513,10 @@ void send_msg_userauth_success() {
+@@ -456,6 +579,10 @@ void send_msg_userauth_success() {
  	 * delayed-zlib mode */
  	ses.authstate.authdone = 1;
  
@@ -199,24 +279,15 @@ index ca19382..cbc5446 100644
  #if DROPBEAR_SVR_DROP_PRIVS
  	/* Drop privileges as soon as authentication has happened. */
  	svr_switch_user();
-@@ -504,9 +565,14 @@ void svr_switch_user(void) {
- 	/* We can only change uid/gid as root ... */
+@@ -505,7 +632,7 @@ void svr_switch_user(void) {
  	if (getuid() == 0) {
  
--		if ((setgid(ses.authstate.pw_gid) < 0) ||
+ 		if ((setgid(ses.authstate.pw_gid) < 0) ||
 -			(initgroups(ses.authstate.pw_name, 
--						ses.authstate.pw_gid) < 0)) {
-+		if (setgid(ses.authstate.pw_gid) < 0) {
-+			dropbear_exit("Error changing user group");
-+		}
-+		/* An sftp chroot user had groups set by svr_sftp_chroot(),
-+		 * initgroups() would find no /etc/group inside the chroot */
-+		if (!svr_sftp_chroot_user()
-+			&& initgroups(ses.authstate.pw_name, 
-+						ses.authstate.pw_gid) < 0) {
++			(initgroups(ses.authstate.pw_name,
+ 						ses.authstate.pw_gid) < 0)) {
  			dropbear_exit("Error changing user group");
  		}
- 
 diff --git a/src/svr-chansession.c b/src/svr-chansession.c
 index a2ea1fc..6af073c 100644
 --- a/src/svr-chansession.c
@@ -370,6 +441,273 @@ index 6e50f8f..22a2772 100644
  /* Fuzzing expects all key types to be enabled */
  #if DROPBEAR_FUZZ
  #if defined(DROPBEAR_DSS)
+diff --git a/test/test_sftp_chroot_policy.py b/test/test_sftp_chroot_policy.py
+new file mode 100644
+index 0000000..d722756
+--- /dev/null
++++ b/test/test_sftp_chroot_policy.py
+@@ -0,0 +1,261 @@
++#!/usr/bin/env python3
++"""Run without root: python3 test/test_sftp_chroot_policy.py.
++
++Compile the actual chroot and privilege-switch functions with instrumented
++credential/chroot calls. Directory walking, symlink rejection and directory
++replacement use real filesystem calls. This does not replace a Linux root
++integration test of the complete SSH server.
++"""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++SOURCE = Path(__file__).resolve().parents[1] / "src/svr-auth.c"
++HARNESS = r'''
++#define _GNU_SOURCE
++#define _DARWIN_C_SOURCE
++#include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <grp.h>
++#include <limits.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <syslog.h>
++#include <time.h>
++#include <unistd.h>
++#define DROPBEAR_SFTP_CHROOT 1
++#define DROPBEAR_SFTP_CHROOT_GROUP "sftponly"
++#define SFTP_INTERNAL_NAME "internal-sftp"
++#define DROPBEAR_SUCCESS 0
++#define DROPBEAR_FAILURE -1
++#define TRACE(x)
++struct { struct {
++    uid_t pw_uid; gid_t pw_gid; char *pw_name, *pw_dir;
++    unsigned int sftp_chroot, authdone;
++} authstate; } ses;
++struct { gid_t utmp_gid; int have_utmp_gid; } svr_ses;
++#define svr_sftp_chroot_user() (ses.authstate.sftp_chroot)
++static uid_t uid;
++static gid_t gid;
++static int jailed, groups_set;
++static const char *scenario, *fixture;
++static struct stat home_st, parent_st;
++static int is_case(const char *s) { return strcmp(scenario, s) == 0; }
++static int same_inode(const struct stat *a, const struct stat *b) {
++    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
++}
++static void unprivileged_in_jail(void) { assert(!jailed || uid != 0); }
++static struct group *test_getgrnam(const char *name) {
++    static char *members[] = { "alice", NULL };
++    static struct group gr;
++    assert(!jailed); /* No NSS lookups after the jail is entered. */
++    assert(strcmp(name, "sftponly") == 0);
++    gr.gr_gid = 77; gr.gr_mem = members;
++    return &gr;
++}
++static int test_fstat(int fd, struct stat *st) {
++    if (fstat(fd, st) < 0) return -1;
++    /* Give the fixture trusted ancestors without needing host root. */
++    st->st_uid = 0;
++    st->st_mode = (st->st_mode & S_IFMT) | 0755;
++    if (same_inode(st, &home_st)) {
++        st->st_uid = is_case("root-home") ? 0 : 1001;
++        if (is_case("other-owner")) st->st_uid = 1002;
++        if (is_case("writable-home")) st->st_mode |= S_IWGRP;
++    }
++    if (same_inode(st, &parent_st)) {
++        if (is_case("untrusted-parent")) st->st_uid = 1001;
++        if (is_case("writable-parent")) st->st_mode |= S_IWOTH;
++    }
++    return 0;
++}
++static int test_initgroups(const char *name, gid_t g) {
++    char old[PATH_MAX], moved[PATH_MAX];
++    assert(!jailed && uid == 0 && g == 77 && strcmp(name, "alice") == 0);
++    if (is_case("fail-initgroups")) return -1;
++    groups_set = 1;
++    if (is_case("replace-home")) {
++        snprintf(old, sizeof(old), "%s/home", fixture);
++        snprintf(moved, sizeof(moved), "%s/moved", fixture);
++        assert(rename(old, moved) == 0);
++        assert(symlink("/", old) == 0);
++    }
++    return 0;
++}
++static int test_setgid(gid_t g) {
++    assert(!jailed && uid == 0 && groups_set);
++    if (is_case("fail-setgid")) return -1;
++    if (!is_case("wrong-gid")) gid = g;
++    return 0;
++}
++static int test_fchdir(int fd) {
++    assert(!jailed);
++    if (is_case("fail-fchdir")) return -1;
++    return fchdir(fd);
++}
++static int test_chroot(const char *path) {
++    struct stat st;
++    assert(!jailed && uid == 0 && groups_set);
++    assert(strcmp(path, ".") == 0);
++    assert(stat(".", &st) == 0 && same_inode(&st, &home_st));
++    if (is_case("fail-chroot")) return -1;
++    jailed = 1;
++    return 0;
++}
++static int test_setuid(uid_t u) {
++    assert(jailed && uid == 0 && u == 1001);
++    if (is_case("fail-setuid")) return -1;
++    if (!is_case("wrong-uid")) uid = u;
++    return 0;
++}
++static int test_chdir(const char *path) {
++    assert(jailed && uid == 1001 && strcmp(path, "/") == 0);
++    return 0; /* The real cwd is already the selected jail directory. */
++}
++static int test_setresgid(gid_t r, gid_t e, gid_t s) {
++    (void)r; (void)e; (void)s;
++    abort(); /* No retained utmp group for SFTP-only connections. */
++}
++static void test_exit(int code) __attribute__((noreturn));
++static void test_exit(int code) { assert(jailed && code == EXIT_FAILURE); exit(88); }
++static void dropbear_exit(const char *fmt, ...) __attribute__((noreturn));
++static void dropbear_exit(const char *fmt, ...) {
++    va_list ap;
++    unprivileged_in_jail();
++    va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
++    exit(79);
++}
++static void dropbear_log(int priority, const char *fmt, ...) {
++    (void)priority; (void)fmt; unprivileged_in_jail();
++}
++static char *test_strdup(const char *s) { unprivileged_in_jail(); return strdup(s); }
++#define getgrnam test_getgrnam
++#define fstat test_fstat
++#define getuid() uid
++#define geteuid() uid
++#define getgid() gid
++#define getegid() gid
++#define initgroups test_initgroups
++#define setgid test_setgid
++#define setuid test_setuid
++#define setresgid test_setresgid
++#define chroot test_chroot
++#define fchdir test_fchdir
++#define chdir test_chdir
++#define _exit test_exit
++#define m_close(fd) assert(close(fd) == 0)
++#define m_free free
++#define m_strdup test_strdup
++'''
++MAIN = r'''
++int main(int argc, char **argv) {
++    char home[PATH_MAX];
++    assert(argc == 4);
++    fixture = argv[1]; scenario = argv[2];
++    snprintf(home, sizeof(home), "%s/home", fixture);
++    assert(stat(home, &home_st) == 0 && stat(fixture, &parent_st) == 0);
++    ses.authstate.pw_uid = is_case("root-account") ? 0 : 1001;
++    ses.authstate.pw_gid = 77;
++    ses.authstate.pw_name = "alice";
++    ses.authstate.pw_dir = strdup(argv[3]);
++    ses.authstate.authdone = 1;
++    svr_sftp_chroot();
++    assert(jailed && ses.authstate.sftp_chroot && uid == 1001 && gid == 77);
++    assert(strcmp(ses.authstate.pw_dir, "/") == 0);
++    svr_switch_user();
++    assert(!svr_ses.have_utmp_gid);
++    free(ses.authstate.pw_dir);
++    return 0;
++}
++'''
++
++
++class ChrootPolicy(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.build = tempfile.TemporaryDirectory(prefix="dropbear-chroot-test-")
++        cls.addClassCleanup(cls.build.cleanup)
++        src = SOURCE.read_text()
++        start = src.index("#if DROPBEAR_SFTP_CHROOT\n/*")
++        end = src.index("/* Send a success message", start)
++        switch_start = src.index("#if DROPBEAR_SVR_DROP_PRIVS\n/* Returns")
++        switch_end = src.index("void svr_raise_gid_utmp", switch_start)
++        cfile = Path(cls.build.name) / "harness.c"
++        cfile.write_text(HARNESS + src[start:end] + src[switch_start:switch_end] + MAIN)
++        cls.binaries = {}
++        for internal, command in ((1, "internal-sftp"), (0, "internal-sftp"),
++                                  (1, "/.sftpserver"), (0, "/.sftpserver")):
++            for early_drop in (0, 1):
++                key = (internal, command, early_drop)
++                binary = Path(cls.build.name) / ("harness-%d" % len(cls.binaries))
++                subprocess.run([os.environ.get("CC", "cc"), "-std=c99", "-Wall",
++                                "-Wextra", "-Wno-unused-function", "-Werror",
++                                "-fsanitize=address,undefined", "-g",
++                                "-DDROPBEAR_SFTP_INTERNAL=%d" % internal,
++                                "-DDROPBEAR_SVR_DROP_PRIVS=%d" % early_drop,
++                                '-DDROPBEAR_SFTP_CHROOT_SERVER="%s"' % command,
++                                str(cfile), "-o", str(binary)], check=True)
++                cls.binaries[key] = binary
++
++    def run_case(self, key, scenario, expected):
++        with tempfile.TemporaryDirectory(prefix="dropbear-chroot-fs-") as tmp:
++            base = Path(tmp).resolve()
++            home = base / "home"
++            home.mkdir()
++            path = str(home)
++            if scenario == "home-symlink":
++                (base / "link").symlink_to(home, target_is_directory=True)
++                path = str(base / "link")
++            elif scenario == "parent-symlink":
++                (base / "link").symlink_to(base, target_is_directory=True)
++                path = str(base / "link/home")
++            elif scenario == "relative":
++                path = "home"
++            elif scenario == "dot":
++                path = str(base) + "/./home"
++            elif scenario == "dotdot":
++                path = str(base) + "/home/../home"
++            elif scenario == "trailing-slash":
++                path += "/"
++            elif scenario == "not-directory":
++                (base / "file").touch()
++                path = str(base / "file")
++            result = subprocess.run([str(self.binaries[key]), str(base), scenario, path],
++                                    capture_output=True, text=True, timeout=5)
++            self.assertEqual(result.returncode, expected, result.stderr)
++            self.assertNotIn("AddressSanitizer", result.stderr)
++            self.assertNotIn("runtime error:", result.stderr)
++
++    def test_policy_matrix(self):
++        for key in self.binaries:
++            for scenario in ("user-home", "root-home"):
++                with self.subTest(key=key, scenario=scenario):
++                    permitted = scenario == "root-home" or key[:2] == (1, "internal-sftp")
++                    self.run_case(key, scenario, 0 if permitted else 79)
++
++    def test_traversal_and_failures(self):
++        for early_drop in (0, 1):
++            key = (1, "internal-sftp", early_drop)
++            for scenario in ("other-owner", "writable-home", "untrusted-parent",
++                             "writable-parent", "home-symlink", "parent-symlink",
++                             "relative", "dot", "dotdot", "not-directory",
++                             "root-account", "fail-initgroups", "fail-setgid",
++                             "fail-fchdir", "fail-chroot"):
++                with self.subTest(early_drop=early_drop, scenario=scenario):
++                    self.run_case(key, scenario, 79)
++            for scenario in ("fail-setuid", "wrong-uid", "wrong-gid"):
++                with self.subTest(early_drop=early_drop, scenario=scenario):
++                    self.run_case(key, scenario, 88)
++            for scenario in ("replace-home", "trailing-slash"):
++                with self.subTest(early_drop=early_drop, scenario=scenario):
++                    self.run_case(key, scenario, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
 -- 
 2.39.5 (Apple Git-154)
 
