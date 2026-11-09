@@ -1297,6 +1297,9 @@ int sftp_server_main(int infd, int outfd, const char *user) {
 				fatal("expected SSH_FXP_INIT");
 			}
 			(void)get_u32(&in); /* client version, we only do 3 */
+			if (in.bad) {
+				fatal("truncated SSH_FXP_INIT");
+			}
 			send_version();
 			initialized = 1;
 			continue;
