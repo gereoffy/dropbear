@@ -655,15 +655,10 @@ static void do_open(uint32_t id, struct sftp_in *in) {
 	mode = (a.flags & SSH_FILEXFER_ATTR_PERMISSIONS)
 		? (mode_t)(a.perm & SFTP_MODE_MASK) : 0666;
 
-	/* O_NONBLOCK so a FIFO can't hang us, cleared again below */
+	/* Keep O_NONBLOCK for I/O as well as open, so FIFOs cannot block. */
 	fd = open(path, flags | O_NONBLOCK | O_NOCTTY, mode);
 	if (fd < 0) {
 		send_errno(id, errno);
-		goto out;
-	}
-	if (fcntl(fd, F_SETFL, flags & O_APPEND) < 0) {
-		send_errno(id, errno);
-		close(fd);
 		goto out;
 	}
 	h = handle_new(HANDLE_FILE, fd, (pflags & SSH_FXF_APPEND) != 0, NULL, path);
