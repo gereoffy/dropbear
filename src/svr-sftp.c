@@ -839,6 +839,9 @@ static void do_fsetstat(uint32_t id, struct sftp_in *in) {
 		send_status(id, SSH_FX_FAILURE, "Invalid handle");
 		return;
 	}
+#if SFTP_LOG_OPS
+	sftp_log(LOG_INFO, "sftp user %s: fsetstat \"%s\"", sftp_user, logpath(h->path));
+#endif
 	send_result(id, apply_attrs(handle_fd(h), h->path, &a));
 }
 
