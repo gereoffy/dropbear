@@ -60,6 +60,7 @@ void svr_auth_password(int valid_user) {
 	/* "------" can't match, used if the client sent no code */
 	char totpcode[SVR_TOTP_DIGITS + 1] = "------";
 	unsigned int i;
+	int totpstate = SVR_TOTP_NOT_NEEDED;
 #endif
 
 	/* check if client wants to change password */
@@ -72,8 +73,12 @@ void svr_auth_password(int valid_user) {
 
 	password = buf_getstring(ses.payload, &passwordlen);
 #if DROPBEAR_SVR_TOTP_AUTH
-	/* the password is followed by the 6 digit TOTP code, split it off */
-	if (passwordlen >= SVR_TOTP_DIGITS) {
+	if (valid_user) {
+		totpstate = svr_totp_state(ses.authstate.pw_name);
+	}
+	/* if the user has a TOTP secret the password is followed by the 6 digit
+	 * code, split it off. Other users' passwords are left as they are. */
+	if (totpstate == SVR_TOTP_NEEDED && passwordlen >= SVR_TOTP_DIGITS) {
 		unsigned int codepos = passwordlen - SVR_TOTP_DIGITS;
 		for (i = 0; i < SVR_TOTP_DIGITS; i++) {
 			if (password[codepos + i] < '0' || password[codepos + i] > '9') {
@@ -128,17 +133,25 @@ void svr_auth_password(int valid_user) {
 
 	passwordok = (constant_time_strcmp(testcrypt, passwdcrypt) == 0);
 #if DROPBEAR_SVR_TOTP_AUTH
-	/* always check the code, the failure message doesn't say which part was
-	 * wrong. A good code is only used up if the password was right too. */
-	if (svr_totp_check(ses.authstate.pw_name, totpcode, passwordok)
-			== DROPBEAR_FAILURE) {
-		if (passwordok) {
-			dropbear_log(LOG_WARNING,
-					"Bad TOTP code for '%s' from %s",
-					ses.authstate.pw_name,
-					svr_ses.addrstring);
-			send_msg_userauth_failure(0, 1);
-			return;
+	if (totpstate == SVR_TOTP_ERROR) {
+		/* already logged, the TOTP file or the user's entry is unusable */
+		send_msg_userauth_failure(0, 1);
+		return;
+	}
+	if (totpstate == SVR_TOTP_NEEDED) {
+		/* always check the code, the failure message doesn't say which part
+		 * was wrong. A good code is only used up if the password was right
+		 * too. */
+		if (svr_totp_check(ses.authstate.pw_name, totpcode, passwordok)
+				== DROPBEAR_FAILURE) {
+			if (passwordok) {
+				dropbear_log(LOG_WARNING,
+						"Bad TOTP code for '%s' from %s",
+						ses.authstate.pw_name,
+						svr_ses.addrstring);
+				send_msg_userauth_failure(0, 1);
+				return;
+			}
 		}
 	}
 #endif

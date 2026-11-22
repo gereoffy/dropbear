@@ -253,13 +253,19 @@ group1 in Dropbear server too */
 /* Two-factor password logins. The client types its password immediately
  * followed by the 6 digit code from an authenticator app (RFC 6238 TOTP,
  * SHA1, 30 second steps), for example "hunter2" and "123456" is entered as
- * "hunter2123456". Needs DROPBEAR_SVR_PASSWORD_AUTH. Users without an entry
- * in DROPBEAR_TOTP_FILE can't log in with a password, public key logins
- * are not affected. A code can be used only once.
+ * "hunter2123456". Needs DROPBEAR_SVR_PASSWORD_AUTH. Users with an entry in
+ * DROPBEAR_TOTP_FILE must give the code. Public key logins are not affected.
+ * A code can be used only once.
  * The file has lines of "user:BASE32SECRET:0000000000", it must be owned by the
  * user dropbear runs as and have mode 0600, see manpages/dropbear.8 */
 #define DROPBEAR_SVR_TOTP_AUTH 0
 #define DROPBEAR_TOTP_FILE "/etc/dropbear/totp"
+/* 1: users without an entry in the file can't log in with a password.
+ * 0: they can, with the password alone, so the codes can be handed out one
+ * user at a time. Set it to 1 when everyone has one. A missing, unsafe or
+ * broken file blocks all password logins, it never lets anyone in without a
+ * code they should have. */
+#define DROPBEAR_TOTP_REQUIRED 1
 /* Codes this many 30 second steps before and after the current time are
  * accepted, to allow for clock differences. 1 is +-30 seconds, 4 is +-2 minutes.
  * Each extra step makes a lucky guess a little more likely, so keep it small. */

@@ -144,10 +144,10 @@ static void hotp_digits(const unsigned char *key, size_t keylen,
 	m_burn(h, sizeof(h));
 }
 
-/* Looks up the user in the buffer. On success fills in the secret (as given
+/* Looks up the user in the buffer. Returns 1 and fills in the secret (as given
  * in the file), the last used step and the file offset of the 10 digit state
- * field. Returns DROPBEAR_FAILURE, with a log message, if the user is not
- * listed or the entry is malformed. */
+ * field, 0 if the user isn't listed, or -1 (logged) if the entry is
+ * malformed. */
 static int find_entry(const char *buf, size_t size, const char *user,
 		const char **secret, size_t *secretlen,
 		uint64_t *last, size_t *stateoff) {
@@ -195,18 +195,112 @@ static int find_entry(const char *buf, size_t size, const char *user,
 			*last = *last * 10 + (c - '0');
 		}
 		*stateoff = (c2 + 1) - buf;
-		return DROPBEAR_SUCCESS;
+		return 1;
 	}
-
-	dropbear_log(LOG_WARNING,
-			"No TOTP secret for '%s', password login refused", user);
-	return DROPBEAR_FAILURE;
+	return 0;
 
 malformed:
 	dropbear_log(LOG_WARNING,
 			"Malformed TOTP entry for '%s' in %s, needs user:BASE32SECRET:0000000000",
 			user, DROPBEAR_TOTP_FILE);
+	return -1;
+}
+
+/* Opens DROPBEAR_TOTP_FILE, takes the lock, checks it is safe and reads it.
+ * On success the caller owns *fd (closing it drops the lock) and *buf
+ * (burn and free it). On failure (logged) nothing is left open. */
+static int totp_load(int *fd, char **buf, size_t *size) {
+	struct stat st;
+	struct flock lock;
+	size_t got = 0;
+
+	*fd = open(DROPBEAR_TOTP_FILE, O_RDWR
+#ifdef O_NOFOLLOW
+			| O_NOFOLLOW
+#endif
+			);
+	if (*fd < 0) {
+		dropbear_log(LOG_WARNING, "Can't open TOTP file %s: %s",
+				DROPBEAR_TOTP_FILE, strerror(errno));
+		return DROPBEAR_FAILURE;
+	}
+
+	memset(&lock, 0, sizeof(lock));
+	lock.l_type = F_WRLCK;
+	lock.l_whence = SEEK_SET;
+	while (fcntl(*fd, F_SETLKW, &lock) < 0) {
+		if (errno != EINTR) {
+			dropbear_log(LOG_WARNING, "Can't lock TOTP file: %s", strerror(errno));
+			goto fail;
+		}
+	}
+	/* the secrets must not be readable or changeable by anyone else */
+	if (fstat(*fd, &st) < 0 || !S_ISREG(st.st_mode)
+			|| st.st_uid != geteuid()
+			|| (st.st_mode & (S_IRWXG | S_IRWXO)) != 0
+			|| st.st_size > TOTP_FILE_MAXSIZE) {
+		dropbear_log(LOG_WARNING,
+				"TOTP file %s must be a regular file owned by uid %d, mode 0600, under %d bytes",
+				DROPBEAR_TOTP_FILE, (int)geteuid(), TOTP_FILE_MAXSIZE);
+		goto fail;
+	}
+
+	*size = st.st_size;
+	*buf = m_malloc(*size + 1);
+	while (got < *size) {
+		ssize_t r = read(*fd, *buf + got, *size - got);
+		if (r < 0 && errno == EINTR) {
+			continue;
+		}
+		if (r <= 0) {
+			dropbear_log(LOG_WARNING, "Can't read TOTP file: %s", strerror(errno));
+			m_burn(*buf, *size + 1);
+			m_free(*buf);
+			goto fail;
+		}
+		got += r;
+	}
+	return DROPBEAR_SUCCESS;
+
+fail:
+	close(*fd);
 	return DROPBEAR_FAILURE;
+}
+
+/* Says whether the password of user has to be followed by a TOTP code:
+ * SVR_TOTP_NEEDED if the user has an entry in the file, SVR_TOTP_NOT_NEEDED if
+ * not and DROPBEAR_TOTP_REQUIRED is 0. Everything else, including a missing or
+ * unsafe file, is SVR_TOTP_ERROR so a broken setup never lets anyone in
+ * without a code. */
+int svr_totp_state(const char *user) {
+	int fd, found;
+	char *buf = NULL;
+	size_t size = 0;
+	const char *secret;
+	size_t secretlen, stateoff;
+	uint64_t last;
+
+	if (totp_load(&fd, &buf, &size) == DROPBEAR_FAILURE) {
+		return SVR_TOTP_ERROR;
+	}
+	found = find_entry(buf, size, user, &secret, &secretlen, &last, &stateoff);
+	m_burn(buf, size + 1);
+	m_free(buf);
+	close(fd);
+
+	if (found < 0) {
+		return SVR_TOTP_ERROR;
+	}
+	if (found > 0) {
+		return SVR_TOTP_NEEDED;
+	}
+#if DROPBEAR_TOTP_REQUIRED
+	dropbear_log(LOG_WARNING,
+			"No TOTP secret for '%s', password login refused", user);
+	return SVR_TOTP_ERROR;
+#else
+	return SVR_TOTP_NOT_NEEDED;
+#endif
 }
 
 /* Checks the SVR_TOTP_DIGITS ascii digit code for user. If commit is set and
@@ -217,63 +311,20 @@ malformed:
 int svr_totp_check(const char *user, const char *code, int commit) {
 	int ret = DROPBEAR_FAILURE;
 	int fd;
-	struct stat st;
-	struct flock lock;
 	char *buf = NULL;
-	size_t size = 0, got = 0;
+	size_t size = 0;
 	const char *secret = NULL;
 	size_t secretlen = 0, stateoff = 0, keylen = 0;
 	uint64_t last = 0, cur, step, matched = 0;
 	unsigned char key[TOTP_MAX_KEY];
 	int i, found = 0;
 
-	fd = open(DROPBEAR_TOTP_FILE, O_RDWR
-#ifdef O_NOFOLLOW
-			| O_NOFOLLOW
-#endif
-			);
-	if (fd < 0) {
-		dropbear_log(LOG_WARNING, "Can't open TOTP file %s: %s",
-				DROPBEAR_TOTP_FILE, strerror(errno));
+	if (totp_load(&fd, &buf, &size) == DROPBEAR_FAILURE) {
 		return DROPBEAR_FAILURE;
 	}
 
-	/* the secrets must not be readable or changeable by anyone else */
-	memset(&lock, 0, sizeof(lock));
-	lock.l_type = F_WRLCK;
-	lock.l_whence = SEEK_SET;
-	while (fcntl(fd, F_SETLKW, &lock) < 0) {
-		if (errno != EINTR) {
-			dropbear_log(LOG_WARNING, "Can't lock TOTP file: %s", strerror(errno));
-			goto out;
-		}
-	}
-	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)
-			|| st.st_uid != geteuid()
-			|| (st.st_mode & (S_IRWXG | S_IRWXO)) != 0
-			|| st.st_size > TOTP_FILE_MAXSIZE) {
-		dropbear_log(LOG_WARNING,
-				"TOTP file %s must be a regular file owned by uid %d, mode 0600, under %d bytes",
-				DROPBEAR_TOTP_FILE, (int)geteuid(), TOTP_FILE_MAXSIZE);
-		goto out;
-	}
-
-	size = st.st_size;
-	buf = m_malloc(size + 1);
-	while (got < size) {
-		ssize_t r = read(fd, buf + got, size - got);
-		if (r < 0 && errno == EINTR) {
-			continue;
-		}
-		if (r <= 0) {
-			dropbear_log(LOG_WARNING, "Can't read TOTP file: %s", strerror(errno));
-			goto out;
-		}
-		got += r;
-	}
-
-	if (find_entry(buf, size, user, &secret, &secretlen, &last, &stateoff)
-			== DROPBEAR_FAILURE) {
+	if (find_entry(buf, size, user, &secret, &secretlen, &last, &stateoff) != 1) {
+		/* svr_totp_state() saw the entry a moment ago, so it was changed */
 		goto out;
 	}
 	if (base32_decode(secret, secretlen, key, &keylen) == DROPBEAR_FAILURE) {
@@ -314,10 +365,8 @@ int svr_totp_check(const char *user, const char *code, int commit) {
 	ret = DROPBEAR_SUCCESS;
 
 out:
-	if (buf) {
-		m_burn(buf, size + 1);
-		m_free(buf);
-	}
+	m_burn(buf, size + 1);
+	m_free(buf);
 	m_burn(key, sizeof(key));
 	close(fd); /* also drops the lock */
 	return ret;

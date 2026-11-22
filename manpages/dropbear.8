@@ -266,8 +266,13 @@ and is updated in place after every login so that a code works only once. The
 file must be owned by the user dropbear runs as, with mode 0600, otherwise it is
 refused. Codes up to
 .Dv DROPBEAR_TOTP_WINDOW
-steps (30 seconds each) away from the server time are accepted. Users without a
-line in the file can't use a password, public key logins are not affected.
+steps (30 seconds each) away from the server time are accepted. Public key
+logins are not affected. Users who have a line in the file always need the
+code. Users without one can't use a password if
+.Dv DROPBEAR_TOTP_REQUIRED
+is 1, and can log in with the password alone if it is 0, which allows handing
+out the secrets one user at a time. A missing, unsafe or broken file blocks all
+password logins either way.
 .Fl B
 can't be used with this option.
 .It Message Of The Day

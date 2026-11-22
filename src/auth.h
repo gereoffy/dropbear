@@ -43,6 +43,11 @@ void svr_auth_pam(int valid_user);
 
 /* number of digits in the TOTP code that follows the password */
 #define SVR_TOTP_DIGITS 6
+/* results of svr_totp_state() */
+#define SVR_TOTP_NOT_NEEDED 0 /* user has no secret and that's allowed */
+#define SVR_TOTP_NEEDED 1 /* password must be followed by a code */
+#define SVR_TOTP_ERROR -1 /* login must fail, reason has been logged */
+int svr_totp_state(const char *user);
 int svr_totp_check(const char *user, const char *code, int commit);
 void svr_switch_user(void);
 void svr_raise_gid_utmp(void);
