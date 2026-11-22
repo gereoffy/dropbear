@@ -40,6 +40,10 @@ void send_msg_userauth_banner(const buffer *msg);
 void svr_auth_password(int valid_user);
 void svr_auth_pubkey(int valid_user);
 void svr_auth_pam(int valid_user);
+
+/* number of digits in the TOTP code that follows the password */
+#define SVR_TOTP_DIGITS 6
+int svr_totp_check(const char *user, const char *code, int commit);
 void svr_switch_user(void);
 void svr_raise_gid_utmp(void);
 void svr_restore_gid(void);

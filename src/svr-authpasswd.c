@@ -55,6 +55,12 @@ void svr_auth_password(int valid_user) {
 	char * password = NULL;
 	unsigned int passwordlen;
 	unsigned int changepw;
+	int passwordok;
+#if DROPBEAR_SVR_TOTP_AUTH
+	/* "------" can't match, used if the client sent no code */
+	char totpcode[SVR_TOTP_DIGITS + 1] = "------";
+	unsigned int i;
+#endif
 
 	/* check if client wants to change password */
 	changepw = buf_getbool(ses.payload);
@@ -65,6 +71,21 @@ void svr_auth_password(int valid_user) {
 	}
 
 	password = buf_getstring(ses.payload, &passwordlen);
+#if DROPBEAR_SVR_TOTP_AUTH
+	/* the password is followed by the 6 digit TOTP code, split it off */
+	if (passwordlen >= SVR_TOTP_DIGITS) {
+		unsigned int codepos = passwordlen - SVR_TOTP_DIGITS;
+		for (i = 0; i < SVR_TOTP_DIGITS; i++) {
+			if (password[codepos + i] < '0' || password[codepos + i] > '9') {
+				break;
+			}
+		}
+		if (i == SVR_TOTP_DIGITS) {
+			memcpy(totpcode, &password[codepos], SVR_TOTP_DIGITS);
+			password[codepos] = '\0';
+		}
+	}
+#endif
 	if (valid_user && passwordlen <= DROPBEAR_MAX_PASSWORD_LEN) {
 		/* the first bytes of passwdcrypt are the salt */
 		passwdcrypt = ses.authstate.pw_passwd;
@@ -105,7 +126,23 @@ void svr_auth_password(int valid_user) {
 		return;
 	}
 
-	if (constant_time_strcmp(testcrypt, passwdcrypt) == 0) {
+	passwordok = (constant_time_strcmp(testcrypt, passwdcrypt) == 0);
+#if DROPBEAR_SVR_TOTP_AUTH
+	/* always check the code, the failure message doesn't say which part was
+	 * wrong. A good code is only used up if the password was right too. */
+	if (svr_totp_check(ses.authstate.pw_name, totpcode, passwordok)
+			== DROPBEAR_FAILURE) {
+		if (passwordok) {
+			dropbear_log(LOG_WARNING,
+					"Bad TOTP code for '%s' from %s",
+					ses.authstate.pw_name,
+					svr_ses.addrstring);
+			send_msg_userauth_failure(0, 1);
+			return;
+		}
+	}
+#endif
+	if (passwordok) {
 		if (svr_opts.multiauthmethod && (ses.authstate.authtypes & ~AUTH_TYPE_PASSWORD)) {
 			/* successful password authentication, but extra auth required */
 			dropbear_log(LOG_NOTICE,

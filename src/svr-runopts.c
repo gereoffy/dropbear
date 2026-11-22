@@ -496,6 +496,12 @@ void svr_getopts(int argc, char ** argv) {
 	if (svr_opts.multiauthmethod && svr_opts.allowblankpass) {
 		dropbear_exit("-t and -B are incompatible");
 	}
+#if DROPBEAR_SVR_TOTP_AUTH
+	if (svr_opts.allowblankpass) {
+		/* a blank password login would skip the TOTP code */
+		dropbear_exit("-B can't be used with DROPBEAR_SVR_TOTP_AUTH");
+	}
+#endif
 
 	if (strlen(svr_opts.authorized_keys_dir) == 0) {
 		dropbear_exit("Bad -D");

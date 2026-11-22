@@ -246,6 +246,30 @@ in the default location - keys will be generated after startup when the first
 connection is established. This had the benefit that the system
 .Pa /dev/urandom
 random number source has a better chance of being securely seeded.
+.It TOTP Two-Factor Passwords
+If compiled with
+.Dv DROPBEAR_SVR_TOTP_AUTH
+password logins also need a one-time code from an authenticator app (RFC 6238,
+SHA1, 6 digits, 30 second steps). The user types the code straight after the
+password, so the password
+.Dq hunter2
+and the code 123456 are entered as
+.Dq hunter2123456 .
+The secrets are in
+.Pa /etc/dropbear/totp
+(changeable with
+.Dv DROPBEAR_TOTP_FILE ) ,
+one line per user in the form
+.Dq user:BASE32SECRET:0000000000 .
+The last field is the time step of the last accepted code, exactly ten digits,
+and is updated in place after every login so that a code works only once. The
+file must be owned by the user dropbear runs as, with mode 0600, otherwise it is
+refused. Codes up to
+.Dv DROPBEAR_TOTP_WINDOW
+steps (30 seconds each) away from the server time are accepted. Users without a
+line in the file can't use a password, public key logins are not affected.
+.Fl B
+can't be used with this option.
 .It Message Of The Day
 By default the file
 .Pa /etc/motd

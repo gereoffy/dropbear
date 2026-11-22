@@ -250,6 +250,21 @@ group1 in Dropbear server too */
  * You can't enable both PASSWORD and PAM. */
 #define DROPBEAR_SVR_PAM_AUTH 0
 
+/* Two-factor password logins. The client types its password immediately
+ * followed by the 6 digit code from an authenticator app (RFC 6238 TOTP,
+ * SHA1, 30 second steps), for example "hunter2" and "123456" is entered as
+ * "hunter2123456". Needs DROPBEAR_SVR_PASSWORD_AUTH. Users without an entry
+ * in DROPBEAR_TOTP_FILE can't log in with a password, public key logins
+ * are not affected. A code can be used only once.
+ * The file has lines of "user:BASE32SECRET:0000000000", it must be owned by the
+ * user dropbear runs as and have mode 0600, see manpages/dropbear.8 */
+#define DROPBEAR_SVR_TOTP_AUTH 0
+#define DROPBEAR_TOTP_FILE "/etc/dropbear/totp"
+/* Codes this many 30 second steps before and after the current time are
+ * accepted, to allow for clock differences. 1 is +-30 seconds, 4 is +-2 minutes.
+ * Each extra step makes a lucky guess a little more likely, so keep it small. */
+#define DROPBEAR_TOTP_WINDOW 1
+
 /* ~/.ssh/authorized_keys authentication.
  * You must define DROPBEAR_SVR_PUBKEY_AUTH in order to use plugins. */
 #define DROPBEAR_SVR_PUBKEY_AUTH 1
