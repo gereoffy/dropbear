@@ -48,6 +48,23 @@ használható (a dropbear a PAM-ot és a jelszót sem engedi egyszerre).
 
 ## Felhasználó felvétele
 
+A `droptotp` (Python 3, csak standard könyvtár, saját QR kódoló) egy lépésben
+létrehozza a titkot, beírja a fájlba és QR kódként kirajzolja:
+
+```bash
+droptotp arpi          # új titok, QR kód, bejegyzés a /etc/dropbear/totp-ba
+droptotp -r arpi       # meglévő titok cseréje
+droptotp -d arpi       # a user titkának törlése
+droptotp -a arpi       # sima ASCII QR (világos hátterű terminálhoz)
+```
+
+Root-ként (vagy annak a usernek a nevében) kell futtatni, aki a dropbeart
+futtatja. A többi kapcsoló (`-f FILE`, `-i ISSUER`, `-l LABEL`) a `droptotp -h`-ban
+van. A fájlt ugyanazzal a zárral írja, amit a dropbear használ, és a rossz
+tulajdonosú vagy módú fájlt nem javítja ki csendben, hanem hibát ad.
+
+Kézzel ugyanez:
+
 ```bash
 install -d -m 700 /etc/dropbear
 touch /etc/dropbear/totp && chmod 600 /etc/dropbear/totp

@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""droptotp - create a TOTP secret for a dropbear user (DROPBEAR_SVR_TOTP_AUTH).
+
+  droptotp arpi              new secret for arpi, show it as a QR code, store it
+  droptotp -r arpi           replace the secret of a user who already has one
+  droptotp -d arpi           remove the user's secret (password only again if
+                             DROPBEAR_TOTP_REQUIRED is 0)
+
+Python 3.6+, standard library only, the QR code encoder is built in. Run it as
+the user dropbear runs as (normally root), the file is owned by that user and
+has mode 0600.
+"""
+
+import argparse
+import fcntl
+import os
+import pwd
+import re
+import secrets
+import socket
+import stat
+import sys
+from base64 import b32encode
+from urllib.parse import quote
+
+DEFAULT_FILE = "/etc/dropbear/totp"
+STATE = "0000000000"  # last used time step, see svr-authtotp.c
+
+
+# ---------------------------------------------------------------- QR encoder
+# Byte mode, error correction level M, versions 1-10, after the public domain
+# style of Project Nayuki's QR Code generator.
+
+# error correction codewords per block and number of blocks, level M, ver 1-10
+_ECC_PER_BLOCK = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26]
+_NUM_BLOCKS = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5]
+_ECL_FORMAT_BITS = 0  # M
+
+
+def _raw_modules(ver):
+    n = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        na = ver // 7 + 2
+        n -= (25 * na - 10) * na - 55
+        if ver >= 7:
+            n -= 36
+    return n
+
+
+def _data_codewords(ver):
+    return _raw_modules(ver) // 8 - _ECC_PER_BLOCK[ver - 1] * _NUM_BLOCKS[ver - 1]
+
+
+def _gf_mul(x, y):
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _rs_divisor(degree):
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _gf_mul(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _gf_mul(root, 2)
+    return result
+
+
+def _rs_remainder(data, divisor):
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result.pop(0)
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _gf_mul(coef, factor)
+    return result
+
+
+def _bit(x, i):
+    return (x >> i) & 1 != 0
+
+
+def _penalty(m):
+    size = len(m)
+    score = 0
+    lines = [[1 if c else 0 for c in row] for row in m]
+    lines += [[lines[y][x] for y in range(size)] for x in range(size)]
+    for line in lines:
+        run = 1
+        for i in range(1, size):
+            if line[i] == line[i - 1]:
+                run += 1
+            else:
+                score += 3 + (run - 5) if run >= 5 else 0
+                run = 1
+        score += 3 + (run - 5) if run >= 5 else 0
+        s = "".join(map(str, line))
+        for pat in ("00001011101", "10111010000"):
+            i = s.find(pat)
+            while i != -1:
+                score += 40
+                i = s.find(pat, i + 1)
+    for y in range(size - 1):
+        for x in range(size - 1):
+            if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                score += 3
+    dark = sum(sum(row) for row in m)
+    total = size * size
+    k = -(-abs(dark * 20 - total * 10) // total) - 1
+    return score + 10 * k
+
+
+_MASKS = [
+    lambda x, y: (x + y) % 2 == 0,
+    lambda x, y: y % 2 == 0,
+    lambda x, y: x % 3 == 0,
+    lambda x, y: (x + y) % 3 == 0,
+    lambda x, y: (x // 3 + y // 2) % 2 == 0,
+    lambda x, y: x * y % 2 + x * y % 3 == 0,
+    lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+    lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0,
+]
+
+
+def make_qr(text):
+    """Returns the QR code of text as a list of rows of booleans (True=dark)."""
+    data = text.encode("utf-8")
+    for ver in range(1, 11):
+        cclen = 8 if ver < 10 else 16
+        if 4 + cclen + 8 * len(data) <= _data_codewords(ver) * 8:
+            break
+    else:
+        raise ValueError("text too long for the built-in QR encoder")
+
+    bits = [0, 1, 0, 0]
+    bits += [(len(data) >> i) & 1 for i in range(cclen - 1, -1, -1)]
+    for b in data:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    cap = _data_codewords(ver) * 8
+    bits += [0] * min(4, cap - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    codewords = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(codewords) < _data_codewords(ver):
+        codewords.append(pad)
+        pad ^= 0xEC ^ 0x11
+
+    # split into blocks, add error correction, interleave
+    nblocks = _NUM_BLOCKS[ver - 1]
+    ecclen = _ECC_PER_BLOCK[ver - 1]
+    rawcw = _raw_modules(ver) // 8
+    nshort = nblocks - rawcw % nblocks
+    shortlen = rawcw // nblocks
+    div = _rs_divisor(ecclen)
+    blocks = []
+    k = 0
+    for i in range(nblocks):
+        dat = codewords[k:k + shortlen - ecclen + (0 if i < nshort else 1)]
+        k += len(dat)
+        ecc = _rs_remainder(dat, div)
+        if i < nshort:
+            dat = dat + [0]
+        blocks.append(dat + ecc)
+    final = []
+    for i in range(len(blocks[0])):
+        for j, blk in enumerate(blocks):
+            if i != shortlen - ecclen or j >= nshort:
+                final.append(blk[i])
+
+    size = ver * 4 + 17
+    m = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]
+
+    def setfn(x, y, dark):
+        m[y][x] = dark
+        fn[y][x] = True
+
+    for i in range(size):
+        setfn(6, i, i % 2 == 0)
+        setfn(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                x, y = cx + dx, cy + dy
+                if 0 <= x < size and 0 <= y < size:
+                    setfn(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+    if ver > 1:
+        na = ver // 7 + 2
+        step = (ver * 4 + na * 2 + 1) // (na * 2 - 2) * 2
+        pos = [size - 7 - i * step for i in range(na - 1)] + [6]
+        pos.reverse()
+        for i, x in enumerate(pos):
+            for j, y in enumerate(pos):
+                if (i, j) in ((0, 0), (0, na - 1), (na - 1, 0)):
+                    continue
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        setfn(x + dx, y + dy, max(abs(dx), abs(dy)) != 1)
+
+    def draw_format(mask):
+        d = _ECL_FORMAT_BITS << 3 | mask
+        rem = d
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        fb = (d << 10 | rem) ^ 0x5412
+        for i in range(6):
+            setfn(8, i, _bit(fb, i))
+        setfn(8, 7, _bit(fb, 6))
+        setfn(8, 8, _bit(fb, 7))
+        setfn(7, 8, _bit(fb, 8))
+        for i in range(9, 15):
+            setfn(14 - i, 8, _bit(fb, i))
+        for i in range(8):
+            setfn(size - 1 - i, 8, _bit(fb, i))
+        for i in range(8, 15):
+            setfn(8, size - 15 + i, _bit(fb, i))
+        setfn(8, size - 8, True)
+
+    draw_format(0)  # reserve the area before placing data
+    if ver >= 7:
+        rem = ver
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        vb = ver << 12 | rem
+        for i in range(18):
+            a, b = size - 11 + i % 3, i // 3
+            setfn(a, b, _bit(vb, i))
+            setfn(b, a, _bit(vb, i))
+
+    i = 0
+    for right in range(size - 1, 0, -2):
+        if right <= 6:
+            right -= 1
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vert if ((right + 1) & 2) == 0 else vert
+                if not fn[y][x] and i < len(final) * 8:
+                    m[y][x] = _bit(final[i >> 3], 7 - (i & 7))
+                    i += 1
+
+    def apply_mask(mask):
+        f = _MASKS[mask]
+        for y in range(size):
+            for x in range(size):
+                if not fn[y][x] and f(x, y):
+                    m[y][x] = not m[y][x]
+
+    best, bestscore = 0, None
+    for mask in range(8):
+        apply_mask(mask)
+        draw_format(mask)
+        score = _penalty(m)
+        apply_mask(mask)
+        if bestscore is None or score < bestscore:
+            best, bestscore = mask, score
+    apply_mask(best)
+    draw_format(best)
+    return m
+
+
+def render_blocks(m, margin=2):
+    """Two rows per text line with half blocks and explicit black/white colours,
+    readable on dark and light terminals."""
+    size = len(m)
+    total = size + 2 * margin
+
+    def dark(x, y):
+        x -= margin
+        y -= margin
+        return 0 <= x < size and 0 <= y < size and m[y][x]
+
+    out = []
+    for y in range(0, total, 2):
+        line = []
+        for x in range(total):
+            top, bot = dark(x, y), dark(x, y + 1)
+            # fg colour paints the upper half block, bg the lower half
+            line.append("\x1b[%d;%dm\u2580" % (30 if top else 97, 40 if bot else 107))
+        out.append("".join(line) + "\x1b[0m")
+    return "\n".join(out)
+
+
+def render_ascii(m, margin=2):
+    """Plain ASCII, '##' per dark module, for light-background terminals."""
+    size = len(m)
+    out = []
+    for y in range(-margin, size + margin):
+        row = []
+        for x in range(-margin, size + margin):
+            on = 0 <= x < size and 0 <= y < size and m[y][x]
+            row.append("##" if on else "  ")
+        out.append("".join(row))
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------- secret file
+
+def die(msg):
+    sys.stderr.write("droptotp: %s\n" % msg)
+    sys.exit(1)
+
+
+def update_file(path, user, secret, replace, delete):
+    """Adds, replaces or removes the user's line, holding the same fcntl lock
+    dropbear takes, and rewrites the file in place."""
+    parent = os.path.dirname(path) or "."
+    if not os.path.isdir(parent):
+        os.makedirs(parent, mode=0o700)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as e:
+        die("can't open %s: %s" % (path, e.strerror))
+    fcntl.lockf(fd, fcntl.LOCK_EX)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        die("%s is not a regular file" % path)
+    if st.st_uid != os.geteuid():
+        die("%s is owned by uid %d, run droptotp as that user (dropbear would "
+            "refuse it otherwise)" % (path, st.st_uid))
+    if st.st_mode & 0o077:
+        die("%s must have mode 0600, run: chmod 600 %s" % (path, path))
+
+    text = os.pread(fd, st.st_size, 0).decode("utf-8", "replace") if st.st_size else ""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    idx = None
+    for n, line in enumerate(lines):
+        if not line.startswith("#") and line.split(":", 1)[0] == user:
+            idx = n
+            break
+
+    if delete:
+        if idx is None:
+            die("%s has no secret in %s" % (user, path))
+        del lines[idx]
+    elif idx is not None:
+        if not replace:
+            die("%s already has a secret in %s, use -r to replace it" % (user, path))
+        lines[idx] = "%s:%s:%s" % (user, secret, STATE)
+    else:
+        lines.append("%s:%s:%s" % (user, secret, STATE))
+
+    new = ("\n".join(lines) + "\n" if lines else "").encode()
+    os.pwrite(fd, new, 0)
+    os.ftruncate(fd, len(new))
+    os.close(fd)  # drops the lock
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="droptotp",
+        description="Create a TOTP secret for a dropbear user and show it as a QR code.")
+    ap.add_argument("user")
+    ap.add_argument("-f", dest="file", default=DEFAULT_FILE,
+                    help="secret file (default %s)" % DEFAULT_FILE)
+    ap.add_argument("-i", dest="issuer", default="dropbear",
+                    help="issuer shown in the app (default dropbear)")
+    ap.add_argument("-l", dest="label", default=None,
+                    help="account name in the app (default user@hostname)")
+    ap.add_argument("-a", dest="ascii", action="store_true",
+                    help="plain ASCII QR code, no colours (for light terminals)")
+    ap.add_argument("-r", dest="replace", action="store_true",
+                    help="replace the secret of a user who already has one")
+    ap.add_argument("-d", dest="delete", action="store_true",
+                    help="remove the user's secret instead of creating one")
+    args = ap.parse_args()
+
+    user = args.user
+    if not re.fullmatch(r"[^\s:\x00-\x1f\x7f]+", user):
+        die("bad user name %r" % user)
+    if args.delete:
+        update_file(args.file, user, None, False, True)
+        print("removed %s from %s" % (user, args.file))
+        return
+
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        sys.stderr.write("droptotp: warning: no system user %r\n" % user)
+
+    secret = b32encode(secrets.token_bytes(20)).decode()  # 160 bits, no padding
+    label = args.label or "%s@%s" % (user, socket.gethostname())
+    uri = "otpauth://totp/%s:%s?secret=%s&issuer=%s" % (
+        quote(args.issuer, safe=""), quote(label, safe="@"), secret,
+        quote(args.issuer, safe=""))
+
+    update_file(args.file, user, secret, args.replace, False)
+
+    qr = make_qr(uri)
+    plain = args.ascii or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb"
+    print(render_ascii(qr) if plain else render_blocks(qr))
+    print()
+    print("user:   %s" % user)
+    print("secret: %s" % secret)
+    print("uri:    %s" % uri)
+    print("stored in %s (SHA1, 6 digits, 30 s). At login type the password followed "
+          "by the 6 digit code." % args.file)
+
+
+if __name__ == "__main__":
+    main()
